@@ -1,0 +1,143 @@
+# =============================================================================
+# Prompt Evaluation Pipeline - Configuration
+# =============================================================================
+# This file drives the whole evaluation run. Fill in the sections marked
+# with "TODO" (prompt text, tool schema). Everything else has sane defaults.
+# =============================================================================
+
+aws:
+  region: us-east-1
+  # AWS profile to use (from ~/.aws/config). Leave empty to use the default
+  # credential chain (env vars, instance role, etc.).
+  profile: ""
+
+# -----------------------------------------------------------------------------
+# INPUT: where the source documents live in S3.
+# Documents are already-extracted JSON files (one document per object).
+# -----------------------------------------------------------------------------
+input:
+  bucket: "TODO-your-input-bucket"
+  # Prefix (folder) that contains the 20 JSON documents.
+  prefix: "documents/"
+  # Only files ending with this suffix are loaded.
+  suffix: ".json"
+  # Optional hard cap on how many docs to load (null = all under the prefix).
+  max_documents: null
+
+# -----------------------------------------------------------------------------
+# OUTPUT: where results get written in S3 (and mirrored locally).
+# A timestamped subfolder is created per run.
+# -----------------------------------------------------------------------------
+output:
+  bucket: "TODO-your-output-bucket"
+  prefix: "eval-runs/"
+  # Local directory where JSONL/CSV are written before upload.
+  local_dir: "out"
+
+# -----------------------------------------------------------------------------
+# THE PROMPT under test. Paste your real prompt here.
+# You can reference the source document with the {document} placeholder.
+# The tool schema below forces every model to return the same structure.
+# -----------------------------------------------------------------------------
+prompt:
+  # System prompt: role / global instructions for the extractor.
+  system: |
+    TODO: paste your system prompt here.
+    Example: "You are a precise document extraction engine. Extract only
+    information present in the document. Never invent values."
+
+  # User prompt template. {document} is replaced with the doc's JSON content.
+  user_template: |
+    TODO: paste your user prompt here.
+
+    Document:
+    {document}
+
+# -----------------------------------------------------------------------------
+# TOOL SCHEMA: the structured extraction contract.
+# Every model is forced (tool_choice) to call this tool, so all outputs share
+# the same shape and are directly comparable. Paste your real JSON Schema in
+# input_schema.json. This is a placeholder example.
+# -----------------------------------------------------------------------------
+extraction_tool:
+  name: "extract_fields"
+  description: "Extract the structured fields from the document."
+  # Standard JSON Schema (draft-07 style) describing the fields to extract.
+  input_schema:
+    type: object
+    properties:
+      # TODO: replace with your real fields.
+      example_field:
+        type: string
+        description: "TODO describe this field"
+    required:
+      - example_field
+
+# -----------------------------------------------------------------------------
+# MODELS UNDER TEST.
+# Verified ACTIVE in your account (us-east-1) as of the run setup.
+# `inference` is "profile" for models that require an inference profile
+# (the runner prefixes the modelId with the region, e.g. us.<modelId>),
+# or "on_demand" for models invocable directly by modelId.
+# Comment out / add rows freely.
+# -----------------------------------------------------------------------------
+models:
+  - id: "anthropic.claude-sonnet-4-6"
+    label: "Claude Sonnet 4.6"
+    inference: profile
+  - id: "anthropic.claude-haiku-4-5-20251001-v1:0"
+    label: "Claude Haiku 4.5"
+    inference: profile
+  - id: "openai.gpt-oss-120b-1:0"
+    label: "GPT-OSS 120B"
+    inference: on_demand
+  - id: "openai.gpt-oss-20b-1:0"
+    label: "GPT-OSS 20B"
+    inference: on_demand
+  - id: "amazon.nova-pro-v1:0"
+    label: "Nova Pro"
+    inference: on_demand
+  - id: "amazon.nova-2-lite-v1:0"
+    label: "Nova 2 Lite"
+    inference: profile
+  - id: "mistral.mistral-large-3-675b-instruct"
+    label: "Mistral Large 3"
+    inference: on_demand
+  - id: "deepseek.v3.2"
+    label: "DeepSeek V3.2"
+    inference: on_demand
+  - id: "qwen.qwen3-32b-v1:0"
+    label: "Qwen3 32B"
+    inference: on_demand
+
+# Inference parameters applied to every extraction call.
+inference_params:
+  max_tokens: 4096
+  temperature: 0.0   # deterministic extraction
+  top_p: 1.0
+
+# -----------------------------------------------------------------------------
+# JUDGE: a single strong, fixed model scores every extraction.
+# It receives (source document + extraction) and returns per-field
+# faithfulness + relevance with cited evidence. Kept separate from the models
+# under test to reduce self-preference bias.
+# -----------------------------------------------------------------------------
+judge:
+  id: "anthropic.claude-opus-5"
+  label: "Claude Opus 5"
+  inference: profile
+  max_tokens: 4096
+  temperature: 0.0
+
+# -----------------------------------------------------------------------------
+# RUN behavior: concurrency, retries, checkpointing.
+# -----------------------------------------------------------------------------
+run:
+  # Max concurrent Bedrock calls (extraction + judge share this pool).
+  # Keep modest to avoid throttling. 800 total calls at 6 concurrent is safe.
+  concurrency: 6
+  # Retry policy for throttling / transient errors.
+  max_retries: 5
+  base_backoff_seconds: 2.0
+  # If true, skip cells already present in the checkpoint JSONL (resume).
+  resume: true
