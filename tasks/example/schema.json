@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "request_code": {
+      "type": ["string", "null"],
+      "description": "Identifier of the loan request."
+    },
+    "requester": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": ["string", "null"], "description": "Full name of the requester." },
+        "email": { "type": ["string", "null"], "description": "Requester email address." }
+      },
+      "required": ["name", "email"]
+    },
+    "pickup_date": {
+      "type": ["string", "null"],
+      "description": "Pickup date, YYYY-MM-DD."
+    },
+    "loan_days": {
+      "type": ["integer", "null"],
+      "description": "Duration of the loan in days."
+    },
+    "items": {
+      "type": "array",
+      "description": "Requested items, in the order they appear.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": { "type": "string" },
+          "quantity": { "type": ["integer", "null"] }
+        },
+        "required": ["description", "quantity"]
+      }
+    }
+  },
+  "required": ["request_code", "requester", "pickup_date", "loan_days", "items"]
+}

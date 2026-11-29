@@ -1,22 +1,19 @@
-"""Typed configuration loader for the prompt-evaluation pipeline.
+"""Typed loader for the engine configuration (``config.yaml``).
 
-Parses ``config.yaml`` into dataclasses and performs lightweight validation so
-failures surface early (before any Bedrock/S3 calls are made).
+The engine config is client-agnostic: AWS settings, models, inference
+parameters, judge, run behavior and the local output directory. Everything
+client-specific (prompts, schema, documents) lives in a task folder.
 """
 
 from __future__ import annotations
 
-import dataclasses
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 
-# --------------------------------------------------------------------------- #
-# Dataclasses
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class AwsConfig:
     region: str
@@ -24,35 +21,21 @@ class AwsConfig:
 
 
 @dataclass(frozen=True)
-class InputConfig:
-    bucket: str
-    prefix: str
-    suffix: str
-    max_documents: int | None = None
-
-
-@dataclass(frozen=True)
 class OutputConfig:
-    bucket: str
-    prefix: str
     local_dir: str
 
 
-@dataclass(frozen=True)
-class PromptConfig:
-    system: str
-    user_template: str
+def resolve_model_id(model_id: str, inference: str, region: str) -> str:
+    """Return the modelId used in the Converse call.
 
-    def render_user(self, document: str) -> str:
-        """Render the user prompt for a given document body."""
-        return self.user_template.replace("{document}", document)
-
-
-@dataclass(frozen=True)
-class ExtractionTool:
-    name: str
-    description: str
-    input_schema: dict[str, Any]
+    Models that require an inference profile are addressed via a cross-region
+    system-defined profile, whose id is the base model id prefixed with the geo
+    derived from the region (e.g. ``us-east-1`` -> ``us.``).
+    """
+    if inference == "profile":
+        geo = region.split("-", 1)[0]
+        return f"{geo}.{model_id}"
+    return model_id
 
 
 @dataclass(frozen=True)
@@ -62,23 +45,14 @@ class ModelSpec:
     inference: str  # "profile" | "on_demand"
 
     def resolved_id(self, region: str) -> str:
-        """Return the modelId used in the Converse call.
-
-        Models that require an inference profile are addressed via a
-        cross-region system-defined profile, whose id is the base model id
-        prefixed with the geo (derived from the region, e.g. ``us.``).
-        """
-        if self.inference == "profile":
-            geo = region.split("-", 1)[0]  # us-east-1 -> us
-            return f"{geo}.{self.id}"
-        return self.id
+        return resolve_model_id(self.id, self.inference, region)
 
 
 @dataclass(frozen=True)
 class InferenceParams:
     max_tokens: int
-    temperature: float
-    top_p: float
+    temperature: float | None = None  # None: omitted from the request
+    top_p: float | None = None
 
 
 @dataclass(frozen=True)
@@ -87,19 +61,17 @@ class JudgeConfig:
     label: str
     inference: str
     max_tokens: int
-    temperature: float
+    temperature: float | None = None
+    top_p: float | None = None
 
     def resolved_id(self, region: str) -> str:
-        if self.inference == "profile":
-            geo = region.split("-", 1)[0]
-            return f"{geo}.{self.id}"
-        return self.id
+        return resolve_model_id(self.id, self.inference, region)
 
 
 @dataclass(frozen=True)
 class RunConfig:
     concurrency: int
-    max_retries: int
+    max_retries: int  # maximum attempts per call, including the first one
     base_backoff_seconds: float
     resume: bool
 
@@ -107,19 +79,13 @@ class RunConfig:
 @dataclass(frozen=True)
 class Config:
     aws: AwsConfig
-    input: InputConfig
     output: OutputConfig
-    prompt: PromptConfig
-    extraction_tool: ExtractionTool
     models: list[ModelSpec]
     inference_params: InferenceParams
     judge: JudgeConfig
     run: RunConfig
 
 
-# --------------------------------------------------------------------------- #
-# Loading & validation
-# --------------------------------------------------------------------------- #
 class ConfigError(ValueError):
     """Raised when the configuration is missing or invalid."""
 
@@ -130,111 +96,112 @@ def _require(mapping: dict[str, Any], key: str, ctx: str) -> Any:
     return mapping[key]
 
 
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def _boolean(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{name} must be true or false.")
+    return value
+
+
+def _section(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    value = _require(raw, key, "root")
+    if not isinstance(value, dict):
+        raise ConfigError(f"'{key}' must be a mapping.")
+    return value
+
+
+def _check_inference(model_id: str, inference: str) -> str:
+    if inference not in ("profile", "on_demand"):
+        raise ConfigError(
+            f"Model '{model_id}' has invalid inference '{inference}' "
+            "(expected 'profile' or 'on_demand')."
+        )
+    return inference
+
+
 def load_config(path: str | Path) -> Config:
     """Load and validate the YAML config into a typed ``Config`` object."""
     path = Path(path)
     if not path.is_file():
         raise ConfigError(f"Config file not found: {path}")
 
-    with path.open("r", encoding="utf-8") as fh:
-        raw: dict[str, Any] = yaml.safe_load(fh) or {}
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Cannot parse {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("The config root must be a mapping.")
 
-    aws_raw = _require(raw, "aws", "root")
-    input_raw = _require(raw, "input", "root")
-    output_raw = _require(raw, "output", "root")
-    prompt_raw = _require(raw, "prompt", "root")
-    tool_raw = _require(raw, "extraction_tool", "root")
+    try:
+        cfg = _build_config(raw)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ConfigError(f"Invalid config value: {exc}") from exc
+
+    if cfg.run.concurrency < 1:
+        raise ConfigError("run.concurrency must be at least 1.")
+    if cfg.run.max_retries < 1:
+        raise ConfigError("run.max_retries must be at least 1.")
+    if cfg.run.base_backoff_seconds < 0:
+        raise ConfigError("run.base_backoff_seconds must not be negative.")
+    return cfg
+
+
+def _build_config(raw: dict[str, Any]) -> Config:
+    aws_raw = _section(raw, "aws")
+    output_raw = raw.get("output") or {}
     models_raw = _require(raw, "models", "root")
-    params_raw = _require(raw, "inference_params", "root")
-    judge_raw = _require(raw, "judge", "root")
-    run_raw = _require(raw, "run", "root")
+    params_raw = _section(raw, "inference_params")
+    judge_raw = _section(raw, "judge")
+    run_raw = _section(raw, "run")
 
     if not isinstance(models_raw, list) or not models_raw:
         raise ConfigError("'models' must be a non-empty list.")
 
-    models = [
-        ModelSpec(
-            id=_require(m, "id", "models[]"),
-            label=m.get("label", m.get("id", "unknown")),
-            inference=m.get("inference", "on_demand"),
+    region = str(_require(aws_raw, "region", "aws"))
+
+    models: list[ModelSpec] = []
+    seen: set[str] = set()
+    for entry in models_raw:
+        model_id = str(_require(entry, "id", "models[]"))
+        model = ModelSpec(
+            id=model_id,
+            label=str(entry.get("label") or model_id),
+            inference=_check_inference(model_id, entry.get("inference", "on_demand")),
         )
-        for m in models_raw
-    ]
+        resolved = model.resolved_id(region)
+        if resolved in seen:
+            raise ConfigError(f"Duplicate model in 'models': {resolved}")
+        seen.add(resolved)
+        models.append(model)
 
-    for m in models:
-        if m.inference not in ("profile", "on_demand"):
-            raise ConfigError(
-                f"Model '{m.id}' has invalid inference '{m.inference}' "
-                "(expected 'profile' or 'on_demand')."
-            )
+    judge_id = str(_require(judge_raw, "id", "judge"))
 
-    cfg = Config(
-        aws=AwsConfig(
-            region=_require(aws_raw, "region", "aws"),
-            profile=aws_raw.get("profile", "") or "",
-        ),
-        input=InputConfig(
-            bucket=_require(input_raw, "bucket", "input"),
-            prefix=input_raw.get("prefix", ""),
-            suffix=input_raw.get("suffix", ".json"),
-            max_documents=input_raw.get("max_documents"),
-        ),
-        output=OutputConfig(
-            bucket=_require(output_raw, "bucket", "output"),
-            prefix=output_raw.get("prefix", "eval-runs/"),
-            local_dir=output_raw.get("local_dir", "out"),
-        ),
-        prompt=PromptConfig(
-            system=_require(prompt_raw, "system", "prompt"),
-            user_template=_require(prompt_raw, "user_template", "prompt"),
-        ),
-        extraction_tool=ExtractionTool(
-            name=_require(tool_raw, "name", "extraction_tool"),
-            description=tool_raw.get("description", ""),
-            input_schema=_require(tool_raw, "input_schema", "extraction_tool"),
-        ),
+    return Config(
+        aws=AwsConfig(region=region, profile=aws_raw.get("profile", "") or ""),
+        output=OutputConfig(local_dir=str(output_raw.get("local_dir") or "out")),
         models=models,
         inference_params=InferenceParams(
             max_tokens=int(params_raw.get("max_tokens", 4096)),
-            temperature=float(params_raw.get("temperature", 0.0)),
-            top_p=float(params_raw.get("top_p", 1.0)),
+            temperature=_optional_float(params_raw.get("temperature")),
+            top_p=_optional_float(params_raw.get("top_p")),
         ),
         judge=JudgeConfig(
-            id=_require(judge_raw, "id", "judge"),
-            label=judge_raw.get("label", judge_raw.get("id", "judge")),
-            inference=judge_raw.get("inference", "profile"),
+            id=judge_id,
+            label=str(judge_raw.get("label") or judge_id),
+            inference=_check_inference(judge_id, judge_raw.get("inference", "profile")),
             max_tokens=int(judge_raw.get("max_tokens", 4096)),
-            temperature=float(judge_raw.get("temperature", 0.0)),
+            temperature=_optional_float(judge_raw.get("temperature")),
+            top_p=_optional_float(judge_raw.get("top_p")),
         ),
         run=RunConfig(
             concurrency=int(run_raw.get("concurrency", 6)),
             max_retries=int(run_raw.get("max_retries", 5)),
             base_backoff_seconds=float(run_raw.get("base_backoff_seconds", 2.0)),
-            resume=bool(run_raw.get("resume", True)),
+            resume=_boolean(run_raw.get("resume", True), "run.resume"),
         ),
     )
-    return cfg
-
-
-def validate_placeholders(cfg: Config) -> list[str]:
-    """Return a list of human-readable warnings for unfilled TODO placeholders.
-
-    Used by the ``--dry-run`` path so the user knows what still needs editing
-    before a real run.
-    """
-    warnings: list[str] = []
-    if cfg.input.bucket.startswith("TODO"):
-        warnings.append("input.bucket still has a TODO placeholder.")
-    if cfg.output.bucket.startswith("TODO"):
-        warnings.append("output.bucket still has a TODO placeholder.")
-    if "TODO" in cfg.prompt.system:
-        warnings.append("prompt.system still contains TODO text.")
-    if "TODO" in cfg.prompt.user_template:
-        warnings.append("prompt.user_template still contains TODO text.")
-    props = cfg.extraction_tool.input_schema.get("properties", {})
-    if "example_field" in props:
-        warnings.append(
-            "extraction_tool.input_schema still uses the example placeholder "
-            "schema (example_field)."
-        )
-    return warnings

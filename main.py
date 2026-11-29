@@ -1,55 +1,94 @@
-"""CLI entrypoint for the prompt-evaluation pipeline.
+"""CLI entrypoint for the prompt-evaluation engine.
 
 Usage:
-    python main.py --config config.yaml --dry-run   # validate only, no calls
-    python main.py --config config.yaml             # full run
-    python main.py --config config.yaml --no-upload # run but keep results local
+    python main.py --task tasks/<name> --dry-run          # validate only, no calls
+    python main.py --task tasks/<name>                    # full run
+    python main.py --task tasks/<name> --run-id <run-id>  # resume a run
 
 Flow:
-    1. Load & validate config.
-    2. (dry-run) report unfilled placeholders and the planned matrix size, stop.
-    3. Load documents from S3.
-    4. Run the (doc x model) matrix -> raw JSONL (resumable).
-    5. Aggregate -> ranked CSV + metadata.
-    6. Upload artifacts to S3 (unless --no-upload).
+    1. Load and validate the engine config, the task folder and the documents.
+    2. (dry-run) print the planned matrix and stop.
+    3. Write run metadata and a snapshot of the prompts and schema.
+    4. Run the pending (doc x model) cells -> results.jsonl + run.log.
+    5. Aggregate -> ranked summary.csv and final metadata.
+
+Exit codes: 0 done, 1 no cell succeeded, 2 invalid config/task, 3 resume refused,
+4 run failed, 130 interrupted.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.config import ConfigError, load_config, validate_placeholders
-from src.loader import load_documents
-from src.reporter import aggregate, upload_to_s3, write_csv, write_metadata
-from src.runner import run_matrix
+from src.config import Config, ConfigError, load_config
+from src.loader import Document, LoaderError, load_documents
+from src.reporter import aggregate, format_cell, write_csv
+from src.run_state import (
+    ResumeError,
+    cell_id,
+    check_resumable,
+    fingerprint,
+    fingerprint_components,
+    latest_records,
+    read_metadata,
+    snapshot_task,
+    write_metadata,
+)
+from src.runner import STATUS_JUDGE_FAILED, STATUS_OK, FatalRunError, run_matrix
+from src.task import Task, TaskError, expected_key, load_task
+
+_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _run_id(text: str) -> str:
+    if not _RUN_ID_PATTERN.fullmatch(text):
+        raise argparse.ArgumentTypeError("use only letters, digits, '.', '_' and '-'")
+    return text
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate a Bedrock extraction prompt across many models."
+        description="Evaluate an extraction task across several Bedrock models."
     )
+    parser.add_argument("--task", required=True, help="Task folder, e.g. tasks/example.")
     parser.add_argument(
         "--config",
         default="config.yaml",
-        help="Path to the YAML config (default: config.yaml).",
+        help="Path to the engine config (default: config.yaml).",
+    )
+    parser.add_argument(
+        "--docs-dir",
+        default=None,
+        help="Read documents from this folder instead of <task>/docs.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=None,
+        help="Only evaluate the first N documents (sorted by name).",
+    )
+    parser.add_argument(
+        "--run-id",
+        type=_run_id,
+        default=None,
+        help="Run id (default: UTC timestamp). Reuse it to resume a run.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate config and report the planned matrix without calling AWS.",
-    )
-    parser.add_argument(
-        "--no-upload",
-        action="store_true",
-        help="Run the evaluation but do not upload results to S3.",
-    )
-    parser.add_argument(
-        "--run-id",
-        default=None,
-        help="Override the run id (default: UTC timestamp). Reuse to resume a run.",
+        help="Validate config and task files and print the matrix size. No model calls.",
     )
     return parser.parse_args(argv)
 
@@ -58,109 +97,218 @@ def _default_run_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _print_dry_run(
+    cfg: Config, task: Task, docs_dir: Path, documents: list[Document]
+) -> None:
+    region = cfg.aws.region
+    with_expected = sum(task.expected_for(d)[0] for d in documents)
+    cells = len(documents) * len(cfg.models)
+    print("=== DRY RUN ===")
+    print(f"Task          : {task.name} ({task.root})")
+    print(f"Region        : {region}")
+    print(f"Profile       : {cfg.aws.profile or '(default chain)'}")
+    print(f"Docs dir      : {docs_dir}")
+    print(f"Documents     : {len(documents)} ({with_expected} with expected answers)")
+    print(f"Models        : {len(cfg.models)}")
+    for m in cfg.models:
+        print(f"                - {m.label} [{m.resolved_id(region)}] ({m.inference})")
+    print(f"Judge         : {cfg.judge.label} [{cfg.judge.resolved_id(region)}]")
+    print(f"Concurrency   : {cfg.run.concurrency}")
+    print(f"Matrix        : {len(documents)} docs x {len(cfg.models)} models = {cells} cells")
+    print(f"Planned calls : up to {cells * 2} (extract + judge), excluding retries")
+    print("\nConfig and task files are valid. No model was called.")
+
+
+def main(argv: list[str] | None = None, client=None) -> int:
+    """Run the CLI. ``client`` injects a Bedrock-compatible client (for tests)."""
     args = _parse_args(argv if argv is not None else sys.argv[1:])
+    # Never let an unprintable character abort a run on a legacy console.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     try:
         cfg = load_config(args.config)
+        task = load_task(args.task)
+
+        run_id = args.run_id or _default_run_id()
+        run_dir = Path(cfg.output.local_dir) / task.name / run_id
+        previous = read_metadata(run_dir)
+
+        # On resume, omitted --docs-dir / --limit fall back to the stored values.
+        stored = previous or {}
+        docs_dir = Path(args.docs_dir or stored.get("docs_dir") or task.docs_dir).resolve()
+        limit = args.limit if args.limit is not None else stored.get("limit")
+        documents = load_documents(docs_dir, limit)
+
+        components = fingerprint_components(cfg, task, documents)
+        if previous is not None:
+            check_resumable(previous, components)
     except ConfigError as exc:
         print(f"[config error] {exc}", file=sys.stderr)
         return 2
-
-    warnings = validate_placeholders(cfg)
-
-    if args.dry_run:
-        print("=== DRY RUN ===")
-        print(f"Region        : {cfg.aws.region}")
-        print(f"Profile       : {cfg.aws.profile or '(default chain)'}")
-        print(f"Input         : s3://{cfg.input.bucket}/{cfg.input.prefix} (*{cfg.input.suffix})")
-        print(f"Output        : s3://{cfg.output.bucket}/{cfg.output.prefix}")
-        print(f"Models        : {len(cfg.models)}")
-        for m in cfg.models:
-            print(f"                - {m.label} [{m.resolved_id(cfg.aws.region)}] ({m.inference})")
-        print(f"Judge         : {cfg.judge.label} [{cfg.judge.resolved_id(cfg.aws.region)}]")
-        print(f"Concurrency   : {cfg.run.concurrency}")
-        print(f"Extraction tool: {cfg.extraction_tool.name}")
-        max_docs = cfg.input.max_documents if cfg.input.max_documents is not None else "all"
-        print(f"Max documents : {max_docs}")
-        print(
-            f"Planned calls : up to {len(cfg.models)} models x N docs x 2 "
-            "(extract + judge)"
-        )
-        if warnings:
-            print("\n[!] Unfilled placeholders detected:")
-            for w in warnings:
-                print(f"    - {w}")
-            print("\nFill these in config.yaml before a real run.")
-        else:
-            print("\nNo placeholder warnings. Config looks ready.")
-        return 0
-
-    # Real run: refuse to proceed if placeholders are clearly unfilled.
-    if warnings:
-        print("[!] Cannot start a real run - config still has placeholders:", file=sys.stderr)
-        for w in warnings:
-            print(f"    - {w}", file=sys.stderr)
-        print("Run with --dry-run to review, then fill config.yaml.", file=sys.stderr)
+    except (TaskError, LoaderError) as exc:
+        print(f"[task error] {exc}", file=sys.stderr)
+        return 2
+    except ResumeError as exc:
+        print(f"[resume error] {exc}", file=sys.stderr)
         return 3
 
-    run_id = args.run_id or _default_run_id()
-    local_dir = Path(cfg.output.local_dir) / run_id
-    jsonl_path = local_dir / "results.jsonl"
-    csv_path = local_dir / "summary.csv"
-    meta_path = local_dir / "run-metadata.json"
+    all_stems = {
+        expected_key(p.relative_to(docs_dir).as_posix())
+        for p in docs_dir.rglob("*")
+        if p.suffix.lower() == ".md"
+    }
+    for orphan in sorted(set(task.expected) - all_stems):
+        print(f"[warning] expected/{orphan}.json matches no document.", file=sys.stderr)
 
-    print(f"Run id: {run_id}")
-    print(f"Loading documents from s3://{cfg.input.bucket}/{cfg.input.prefix} ...")
-    documents = load_documents(cfg)
-    if not documents:
-        print("[!] No documents found under the input prefix. Nothing to do.", file=sys.stderr)
-        return 4
-    print(f"Loaded {len(documents)} documents.")
-
-    total_cells = len(documents) * len(cfg.models)
-    print(
-        f"Matrix: {len(documents)} docs x {len(cfg.models)} models = "
-        f"{total_cells} cells (each = 1 extraction + 1 judge call)."
-    )
-
-    def _progress(done: int, total: int, rec) -> None:
-        status = rec.status
-        faith = rec.faithfulness_avg
-        faith_str = f"{faith:.2f}" if isinstance(faith, (int, float)) else "-"
-        print(
-            f"  [{done}/{total}] {rec.model_label} :: {rec.doc_id} "
-            f"-> {status} (faith={faith_str})"
-        )
-
-    print("Running matrix (resumable checkpoint at results.jsonl)...")
-    evaluated = run_matrix(cfg, documents, jsonl_path, progress=_progress)
-    print(f"Evaluated {evaluated} new cells this run.")
-
-    print("Aggregating results -> summary.csv ...")
-    aggregates = aggregate(jsonl_path)
-    write_csv(aggregates, csv_path)
-    write_metadata(cfg, run_id, meta_path, evaluated)
-
-    ranked = sorted(aggregates, key=lambda a: a.sort_key(), reverse=True)
-    print("\n=== RANKING (by faithfulness, then relevance) ===")
-    for rank, agg in enumerate(ranked, start=1):
-        row = agg.to_row()
-        print(
-            f"  #{rank} {row['model_label']:<22} "
-            f"faith={row['faithfulness_avg']} rel={row['relevance_avg']} "
-            f"ok={row['cells_ok']}/{row['cells_total']}"
-        )
-
-    if args.no_upload:
-        print(f"\nResults kept locally in: {local_dir}")
+    if args.dry_run:
+        _print_dry_run(cfg, task, docs_dir, documents)
         return 0
 
-    print("\nUploading artifacts to S3 ...")
-    uri = upload_to_s3(cfg, run_id, [jsonl_path, csv_path, meta_path])
-    print(f"Uploaded to: {uri}")
-    print(f"Local copy : {local_dir}")
+    jsonl_path = run_dir / "results.jsonl"
+    csv_path = run_dir / "summary.csv"
+    log_path = run_dir / "run.log"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    region = cfg.aws.region
+    now = _now()
+    metadata = {
+        "run_id": run_id,
+        "task": task.name,
+        "status": "running",
+        "started_at": stored.get("started_at", now),
+        "updated_at": now,
+        "region": region,
+        "docs_dir": str(docs_dir),
+        "limit": limit,
+        "documents": [d.doc_id for d in documents],
+        "models": [
+            {"id": m.resolved_id(region), "label": m.label, "inference": m.inference}
+            for m in cfg.models
+        ],
+        "judge": {"id": cfg.judge.resolved_id(region), "label": cfg.judge.label},
+        "inference_params": vars(cfg.inference_params),
+        "fingerprint": fingerprint(components),
+        "fingerprint_components": components,
+        "cells_total": len(documents) * len(cfg.models),
+    }
+    write_metadata(run_dir, metadata)
+    matrix = [
+        cell_id(d.doc_id, m.resolved_id(region)) for d in documents for m in cfg.models
+    ]
+
+    def abort(status: str, message: str, detail: str, exit_code: int) -> int:
+        """Record an early stop. Best effort: the disk itself may be failing."""
+        try:
+            records = _matrix_records(jsonl_path, matrix)
+            metadata.update(_counts(records), status=status, error=detail, updated_at=_now())
+            write_metadata(run_dir, metadata)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warning] metadata not updated: {type(exc).__name__}", file=sys.stderr)
+        text = f"[run {status}] {message} Resume with --run-id {run_id}."
+        print(text, file=sys.stderr, flush=True)
+        try:
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except OSError:
+            pass
+        return exit_code
+
+    try:
+        snapshot_task(task, run_dir)
+        with log_path.open("a", encoding="utf-8", errors="replace") as log_file:
+
+            def log(message: str) -> None:
+                print(message, flush=True)
+                log_file.write(message + "\n")
+                log_file.flush()
+
+            log(
+                f"Run id: {run_id} task={task.name} started={now}\n"
+                f"Matrix: {len(documents)} docs x {len(cfg.models)} models = "
+                f"{metadata['cells_total']} cells"
+            )
+            evaluated = run_matrix(
+                cfg,
+                task,
+                documents,
+                jsonl_path,
+                progress=lambda done, total, cell: log(
+                    format_cell(done, total, cell, cfg.judge.label)
+                ),
+                client=client,
+            )
+            log(f"Evaluated {evaluated} cells in this invocation.")
+
+            records = _matrix_records(jsonl_path, matrix)
+            ranked = aggregate(records)
+            write_csv(ranked, csv_path)
+
+            counts = _counts(records)
+            judge_failed = counts["cells_by_status"].get(STATUS_JUDGE_FAILED, 0)
+            ok = counts["cells_by_status"].get(STATUS_OK, 0)
+            metadata.update(
+                counts,
+                status="completed",
+                updated_at=_now(),
+                cells_evaluated_last_invocation=evaluated,
+                ranking_incomplete=bool(judge_failed),
+            )
+            write_metadata(run_dir, metadata)
+
+            _log_ranking(log, ranked)
+            if judge_failed:
+                log(
+                    f"\nWARNING: ranking is INCOMPLETE: {judge_failed} cells are "
+                    "judge_failed, so faithfulness and relevance were not used to rank. "
+                    "Resume the run to fix it."
+                )
+            if len(records) > ok:
+                log(
+                    f"\n{len(records) - ok} cells are not ok. Retry them with: "
+                    f"--task {args.task} --run-id {run_id}"
+                )
+            log(f"\nResults: {run_dir}")
+            if not ok:
+                log("[run error] No cell succeeded.")
+                return 1
+    except KeyboardInterrupt:
+        return abort("interrupted", "Interrupted by user.", "KeyboardInterrupt", 130)
+    except FatalRunError as exc:
+        return abort("failed", f"{exc}.", str(exc), 4)
+    except Exception as exc:  # noqa: BLE001 - e.g. unknown AWS profile, disk full
+        # Only the type is shown; the full detail goes to run-metadata.json.
+        return abort("failed", f"{type(exc).__name__}.", repr(exc), 4)
     return 0
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _matrix_records(jsonl_path: Path, matrix: list[str]) -> list[dict]:
+    """Latest record of each cell in the current matrix."""
+    latest = latest_records(jsonl_path)
+    return [latest[c] for c in matrix if c in latest]
+
+
+def _counts(records: list[dict]) -> dict:
+    return {
+        "cells_recorded": len(records),
+        "cells_by_status": dict(Counter(r["status"] for r in records)),
+    }
+
+
+def _log_ranking(log, ranked) -> None:
+    log("\n=== RANKING (success rate, accuracy, faithfulness, relevance) ===")
+    for agg in ranked:
+        row = {k: ("-" if v == "" else v) for k, v in agg.to_row().items()}
+        log(
+            f"  #{agg.rank} {row['model_label']:<22} success={row['success_rate']} "
+            f"acc={row['accuracy_avg']} faith={row['faithfulness_avg']} "
+            f"rel={row['relevance_avg']} ok={row['cells_ok']}/{row['cells_total']}"
+        )
 
 
 if __name__ == "__main__":
