@@ -1,21 +1,95 @@
-"""Reporting: consolidate the raw JSONL into a per-model CSV summary and
-upload everything (raw JSONL + summary CSV + run metadata) to S3.
-
-The CSV is the human-facing artifact: one row per model, ranked so the best
-model (highest faithfulness, then relevance) sorts to the top. The JSONL keeps
-the full, auditable detail for any suspicious cell.
-"""
+"""Reporting: per-cell log lines and the ranked per-model CSV summary."""
 
 from __future__ import annotations
 
 import csv
-import json
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-from .config import Config
+from .runner import (
+    STATUS_EXTRACTION_FAILED,
+    STATUS_JUDGE_FAILED,
+    STATUS_OK,
+    STATUS_SCHEMA_INVALID,
+    STATUS_TRUNCATED,
+    CellResult,
+)
+
+_LOG_SCHEMA_ERRORS = 5
+
+
+# --------------------------------------------------------------------------- #
+# Cell log
+# --------------------------------------------------------------------------- #
+def _seconds(ms: int | None) -> str:
+    return "-" if ms is None else f"{ms / 1000:.1f}s"
+
+
+def format_cell(done: int, total: int, cell: CellResult, judge_label: str) -> str:
+    """Multi-line log entry for one cell.
+
+    Never includes document-derived content or raw service messages: only error
+    codes, exception types and schema-declared paths.
+    """
+    schema = {True: "valid", False: "invalid", None: "-"}[cell.schema_valid]
+    head = (
+        f'[{done}/{total}] doc={cell.doc_id} model="{cell.model_label}" '
+        f"id={cell.model_id} status={cell.status} schema={schema}"
+    )
+    if cell.accuracy is not None:
+        head += f" accuracy={cell.accuracy:.2f}"
+    lines = [head]
+
+    extract = (
+        f"       extract: in={cell.extraction_input_tokens} "
+        f"out={cell.extraction_output_tokens} time={_seconds(cell.extraction_time_ms)} "
+        f"total_time={_seconds(cell.extraction_total_time_ms)} "
+        f"attempts={cell.extraction_attempts} stop={cell.stop_reason or '-'}"
+    )
+    if cell.extraction_reused:
+        extract += " (reused)"
+    lines.append(extract)
+
+    if cell.judge_model_id is not None:
+        judge = (
+            f'       judge:   model="{judge_label}" in={cell.judge_input_tokens} '
+            f"out={cell.judge_output_tokens} time={_seconds(cell.judge_time_ms)} "
+            f"total_time={_seconds(cell.judge_total_time_ms)} "
+            f"attempts={cell.judge_attempts}"
+        )
+        if cell.faithfulness_avg is not None and cell.relevance_avg is not None:
+            judge += (
+                f" faithfulness={cell.faithfulness_avg:.2f} "
+                f"relevance={cell.relevance_avg:.2f}"
+            )
+        lines.append(judge)
+    elif cell.status in (STATUS_SCHEMA_INVALID, STATUS_TRUNCATED):
+        reason = cell.status.replace("_", " ")
+        lines.append(f"       judge:   skipped ({reason})")
+
+    if cell.extraction_error_code:
+        lines.append(f"       error:   extract: {cell.extraction_error_code}")
+    if cell.schema_errors:
+        shown = "; ".join(
+            f"{e['log_path']} violates '{e['rule']}'"
+            for e in cell.schema_errors[:_LOG_SCHEMA_ERRORS]
+        )
+        extra = len(cell.schema_errors) - _LOG_SCHEMA_ERRORS
+        if extra > 0:
+            shown += f"; +{extra} more"
+        lines.append(f"       error:   schema: {shown}")
+    if cell.judge_error_code:
+        lines.append(f"       error:   judge: {cell.judge_error_code}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# Aggregation
+# --------------------------------------------------------------------------- #
+def _avg(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
 
 
 @dataclass
@@ -25,167 +99,130 @@ class ModelAggregate:
     cells_total: int = 0
     cells_ok: int = 0
     cells_extraction_failed: int = 0
+    cells_truncated: int = 0
+    cells_schema_invalid: int = 0
     cells_judge_failed: int = 0
+    accuracy_values: list[float] = field(default_factory=list)
     faithfulness_values: list[float] = field(default_factory=list)
     relevance_values: list[float] = field(default_factory=list)
-    extraction_latencies: list[int] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
+    extraction_times: list[int] = field(default_factory=list)
+    extraction_input_tokens: int = 0
+    extraction_output_tokens: int = 0
+    judge_input_tokens: int = 0
+    judge_output_tokens: int = 0
+    rank: int = 0
 
-    def _avg(self, values: list[float]) -> float | None:
-        return sum(values) / len(values) if values else None
+    @property
+    def cells_schema_valid(self) -> int:
+        # A judge failure happens after a valid extraction, so it counts here.
+        return self.cells_ok + self.cells_judge_failed
 
-    def _p50(self, values: list[int]) -> int | None:
-        return int(statistics.median(values)) if values else None
+    @property
+    def success_rate(self) -> float | None:
+        """Schema-valid extractions over all cells."""
+        return self.cells_schema_valid / self.cells_total if self.cells_total else None
+
+    @property
+    def schema_valid_rate(self) -> float | None:
+        """Schema-valid over complete (not truncated) extractions returned."""
+        returned = self.cells_schema_valid + self.cells_schema_invalid
+        return self.cells_schema_valid / returned if returned else None
+
+    def sort_key(self, use_judge: bool = True) -> tuple[float, ...]:
+        """Higher is better. A missing metric ranks below a real 0.0.
+
+        ``use_judge`` is False while any cell is judge_failed, so that a missing
+        judge score can never push a model down.
+        """
+        metrics = [self.success_rate, _avg(self.accuracy_values)]
+        if use_judge:
+            metrics += [_avg(self.faithfulness_values), _avg(self.relevance_values)]
+        return tuple(-1.0 if value is None else value for value in metrics)
 
     def to_row(self) -> dict[str, Any]:
-        faith = self._avg(self.faithfulness_values)
-        rel = self._avg(self.relevance_values)
+        def fmt(value: float | None) -> Any:
+            return "" if value is None else round(value, 4)
+
+        p50 = (
+            int(statistics.median(self.extraction_times)) if self.extraction_times else ""
+        )
         return {
             "model_label": self.model_label,
             "model_id": self.model_id,
-            "faithfulness_avg": round(faith, 4) if faith is not None else "",
-            "relevance_avg": round(rel, 4) if rel is not None else "",
+            "success_rate": fmt(self.success_rate),
+            "schema_valid_rate": fmt(self.schema_valid_rate),
+            "accuracy_avg": fmt(_avg(self.accuracy_values)),
+            "faithfulness_avg": fmt(_avg(self.faithfulness_values)),
+            "relevance_avg": fmt(_avg(self.relevance_values)),
             "cells_total": self.cells_total,
             "cells_ok": self.cells_ok,
             "cells_extraction_failed": self.cells_extraction_failed,
+            "cells_truncated": self.cells_truncated,
+            "cells_schema_invalid": self.cells_schema_invalid,
             "cells_judge_failed": self.cells_judge_failed,
-            "success_rate": (
-                round(self.cells_ok / self.cells_total, 4)
-                if self.cells_total
-                else ""
-            ),
-            "extraction_latency_p50_ms": self._p50(self.extraction_latencies) or "",
-            "total_input_tokens": self.input_tokens,
-            "total_output_tokens": self.output_tokens,
+            "extraction_latency_p50_ms": p50,
+            "extraction_input_tokens": self.extraction_input_tokens,
+            "extraction_output_tokens": self.extraction_output_tokens,
+            "judge_input_tokens": self.judge_input_tokens,
+            "judge_output_tokens": self.judge_output_tokens,
         }
 
-    def sort_key(self) -> tuple[float, float, float]:
-        # Rank by faithfulness, then relevance, then success rate (desc).
-        faith = self._avg(self.faithfulness_values) or -1.0
-        rel = self._avg(self.relevance_values) or -1.0
-        succ = self.cells_ok / self.cells_total if self.cells_total else -1.0
-        return (faith, rel, succ)
+
+CSV_COLUMNS = ["rank", *ModelAggregate("", "").to_row()]
+
+_COUNTERS = {
+    STATUS_OK: "cells_ok",
+    STATUS_EXTRACTION_FAILED: "cells_extraction_failed",
+    STATUS_TRUNCATED: "cells_truncated",
+    STATUS_SCHEMA_INVALID: "cells_schema_invalid",
+    STATUS_JUDGE_FAILED: "cells_judge_failed",
+}
 
 
-_CSV_COLUMNS = [
-    "rank",
-    "model_label",
-    "model_id",
-    "faithfulness_avg",
-    "relevance_avg",
-    "success_rate",
-    "cells_total",
-    "cells_ok",
-    "cells_extraction_failed",
-    "cells_judge_failed",
-    "extraction_latency_p50_ms",
-    "total_input_tokens",
-    "total_output_tokens",
-]
-
-
-def aggregate(jsonl_path: Path) -> list[ModelAggregate]:
-    """Fold the JSONL records into per-model aggregates."""
+def aggregate(records: Iterable[dict[str, Any]]) -> list[ModelAggregate]:
+    """Fold records (one per cell) into per-model aggregates, best first."""
     by_model: dict[str, ModelAggregate] = {}
+    for rec in records:
+        model_id = rec["model_id"]
+        agg = by_model.get(model_id)
+        if agg is None:
+            agg = by_model[model_id] = ModelAggregate(model_id, rec["model_label"])
 
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            mid = rec.get("model_id", "unknown")
-            agg = by_model.get(mid)
-            if agg is None:
-                agg = ModelAggregate(
-                    model_id=mid,
-                    model_label=rec.get("model_label", mid),
-                )
-                by_model[mid] = agg
+        agg.cells_total += 1
+        counter = _COUNTERS[rec["status"]]
+        setattr(agg, counter, getattr(agg, counter) + 1)
 
-            agg.cells_total += 1
-            status = rec.get("status")
-            if status == "ok":
-                agg.cells_ok += 1
-            elif status == "extraction_failed":
-                agg.cells_extraction_failed += 1
-            elif status == "judge_failed":
-                agg.cells_judge_failed += 1
+        for key, values in (
+            ("accuracy", agg.accuracy_values),
+            ("faithfulness_avg", agg.faithfulness_values),
+            ("relevance_avg", agg.relevance_values),
+            ("extraction_time_ms", agg.extraction_times),
+        ):
+            if rec.get(key) is not None:
+                values.append(rec[key])
+        for key in (
+            "extraction_input_tokens",
+            "extraction_output_tokens",
+            "judge_input_tokens",
+            "judge_output_tokens",
+        ):
+            setattr(agg, key, getattr(agg, key) + int(rec.get(key) or 0))
 
-            if rec.get("faithfulness_avg") is not None:
-                agg.faithfulness_values.append(float(rec["faithfulness_avg"]))
-            if rec.get("relevance_avg") is not None:
-                agg.relevance_values.append(float(rec["relevance_avg"]))
-            if rec.get("extraction_latency_ms"):
-                agg.extraction_latencies.append(int(rec["extraction_latency_ms"]))
-            agg.input_tokens += int(rec.get("extraction_input_tokens", 0))
-            agg.input_tokens += int(rec.get("judge_input_tokens", 0))
-            agg.output_tokens += int(rec.get("extraction_output_tokens", 0))
-            agg.output_tokens += int(rec.get("judge_output_tokens", 0))
-
-    return list(by_model.values())
+    use_judge = not any(a.cells_judge_failed for a in by_model.values())
+    ranked = sorted(by_model.values(), key=lambda a: a.model_label)
+    ranked.sort(key=lambda a: a.sort_key(use_judge), reverse=True)
+    for position, agg in enumerate(ranked, start=1):
+        previous = ranked[position - 2] if position > 1 else None
+        tied = previous and previous.sort_key(use_judge) == agg.sort_key(use_judge)
+        agg.rank = previous.rank if tied else position
+    return ranked
 
 
-def write_csv(aggregates: list[ModelAggregate], csv_path: Path) -> None:
+def write_csv(ranked: list[ModelAggregate], csv_path: Path) -> None:
     """Write the ranked per-model summary CSV."""
-    ranked = sorted(aggregates, key=lambda a: a.sort_key(), reverse=True)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=_CSV_COLUMNS)
+        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         writer.writeheader()
-        for rank, agg in enumerate(ranked, start=1):
-            row = agg.to_row()
-            row["rank"] = rank
-            writer.writerow(row)
-
-
-def write_metadata(cfg: Config, run_id: str, meta_path: Path, cell_count: int) -> None:
-    """Persist the config snapshot + run info alongside the results."""
-    meta = {
-        "run_id": run_id,
-        "region": cfg.aws.region,
-        "input": {
-            "bucket": cfg.input.bucket,
-            "prefix": cfg.input.prefix,
-            "suffix": cfg.input.suffix,
-            "max_documents": cfg.input.max_documents,
-        },
-        "models": [
-            {"id": m.id, "label": m.label, "inference": m.inference}
-            for m in cfg.models
-        ],
-        "judge": {"id": cfg.judge.id, "label": cfg.judge.label},
-        "inference_params": {
-            "max_tokens": cfg.inference_params.max_tokens,
-            "temperature": cfg.inference_params.temperature,
-            "top_p": cfg.inference_params.top_p,
-        },
-        "extraction_tool": cfg.extraction_tool.name,
-        "cells_evaluated_total": cell_count,
-    }
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    with meta_path.open("w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=2)
-
-
-def upload_to_s3(cfg: Config, run_id: str, files: list[Path]) -> str:
-    """Upload the given files to s3://<output.bucket>/<output.prefix><run_id>/.
-
-    Returns the S3 URI prefix where files were uploaded.
-    """
-    import boto3
-
-    session_kwargs: dict[str, Any] = {"region_name": cfg.aws.region}
-    if cfg.aws.profile:
-        session_kwargs["profile_name"] = cfg.aws.profile
-    s3 = boto3.Session(**session_kwargs).client("s3")
-
-    base_prefix = f"{cfg.output.prefix.rstrip('/')}/{run_id}"
-    for path in files:
-        if not path.is_file():
-            continue
-        key = f"{base_prefix}/{path.name}"
-        s3.upload_file(str(path), cfg.output.bucket, key)
-
-    return f"s3://{cfg.output.bucket}/{base_prefix}/"
+        for agg in ranked:
+            writer.writerow({"rank": agg.rank, **agg.to_row()})

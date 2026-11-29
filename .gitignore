@@ -5,11 +5,16 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
 
 # Local run outputs
 out/
 *.jsonl
 *.csv
+
+# Client tasks may contain confidential data: only the example is versioned
+tasks/*
+!tasks/example/
 
 # Env / secrets
 .env

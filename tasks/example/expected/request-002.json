@@ -1,0 +1,7 @@
+{
+  "request_code": null,
+  "requester": { "name": "Bruno Vale", "email": null },
+  "pickup_date": "2031-06-17",
+  "loan_days": null,
+  "items": [{ "description": "wireless microphones", "quantity": 3 }]
+}

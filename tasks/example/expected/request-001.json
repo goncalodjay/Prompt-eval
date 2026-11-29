@@ -1,0 +1,10 @@
+{
+  "request_code": "LR-0001",
+  "requester": { "name": "Ada Quill", "email": "ada.quill@example.com" },
+  "pickup_date": "2031-03-04",
+  "loan_days": 5,
+  "items": [
+    { "description": "portable projector", "quantity": 2 },
+    { "description": "folding screen", "quantity": 1 }
+  ]
+}
